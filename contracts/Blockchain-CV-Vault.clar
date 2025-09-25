@@ -3,9 +3,11 @@
 (define-constant ERR-INVALID-INPUT (err u102))
 (define-constant ERR-ALREADY-EXISTS (err u103))
 (define-constant ERR-INVALID-INSTITUTION (err u104))
+(define-constant ERR-SKILL-NOT-FOUND (err u105))
 
 (define-data-var contract-owner principal tx-sender)
 (define-data-var next-record-id uint u1)
+(define-data-var next-endorsement-id uint u1)
 
 (define-map authorized-institutions 
   principal 
@@ -52,6 +54,23 @@
   }
 )
 
+(define-map skill-endorsements
+  uint
+  {
+    record-id: uint,
+    endorser: principal,
+    skill-name: (string-ascii 50),
+    proficiency-level: (string-ascii 20),
+    endorsed-at: uint,
+    active: bool
+  }
+)
+
+(define-map student-endorsements
+  principal
+  (list 100 uint)
+)
+
 (define-read-only (get-contract-owner)
   (var-get contract-owner)
 )
@@ -81,6 +100,14 @@
 
 (define-read-only (get-record-verification (record-id uint))
   (map-get? record-verifications record-id)
+)
+
+(define-read-only (get-skill-endorsement (endorsement-id uint))
+  (map-get? skill-endorsements endorsement-id)
+)
+
+(define-read-only (get-student-endorsements (student principal))
+  (default-to (list) (map-get? student-endorsements student))
 )
 
 (define-read-only (verify-record-hash (record-id uint) (provided-hash (string-ascii 64)))
@@ -183,6 +210,44 @@
         (ok true)
       )
     ERR-RECORD-NOT-FOUND
+  )
+)
+
+(define-public (endorse-skill
+  (record-id uint)
+  (skill-name (string-ascii 50))
+  (proficiency-level (string-ascii 20))
+)
+  (let ((endorsement-id (var-get next-endorsement-id)))
+    (match (map-get? cv-records record-id)
+      record-data
+        (begin
+          (asserts! (is-authorized-institution tx-sender) ERR-NOT-AUTHORIZED)
+          (asserts! (> (len skill-name) u0) ERR-INVALID-INPUT)
+          (asserts! (> (len proficiency-level) u0) ERR-INVALID-INPUT)
+          
+          (map-set skill-endorsements endorsement-id {
+            record-id: record-id,
+            endorser: tx-sender,
+            skill-name: skill-name,
+            proficiency-level: proficiency-level,
+            endorsed-at: stacks-block-height,
+            active: true
+          })
+          
+          (map-set student-endorsements (get student record-data)
+            (unwrap! (as-max-len?
+              (append (get-student-endorsements (get student record-data)) endorsement-id) u100)
+              ERR-INVALID-INPUT
+            )
+          )
+          
+          (var-set next-endorsement-id (+ endorsement-id u1))
+          (print {event: "skill-endorsed", endorsement-id: endorsement-id, record-id: record-id, skill: skill-name})
+          (ok endorsement-id)
+        )
+      ERR-RECORD-NOT-FOUND
+    )
   )
 )
 
@@ -321,6 +386,30 @@
         })
         true
       )
+    false
+  )
+)
+
+(define-public (revoke-skill-endorsement (endorsement-id uint))
+  (match (map-get? skill-endorsements endorsement-id)
+    endorsement-data
+      (begin
+        (asserts! (is-eq tx-sender (get endorser endorsement-data)) ERR-NOT-AUTHORIZED)
+        (ok (map-set skill-endorsements endorsement-id
+          (merge endorsement-data {active: false})
+        ))
+      )
+    ERR-SKILL-NOT-FOUND
+  )
+)
+
+(define-read-only (get-active-student-endorsements (student principal))
+  (filter is-active-endorsement (get-student-endorsements student))
+)
+
+(define-private (is-active-endorsement (endorsement-id uint))
+  (match (map-get? skill-endorsements endorsement-id)
+    endorsement-data (get active endorsement-data)
     false
   )
 )
