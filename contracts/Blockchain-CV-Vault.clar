@@ -4,10 +4,14 @@
 (define-constant ERR-ALREADY-EXISTS (err u103))
 (define-constant ERR-INVALID-INSTITUTION (err u104))
 (define-constant ERR-SKILL-NOT-FOUND (err u105))
+(define-constant ERR-ACCESS-DENIED (err u106))
+(define-constant ERR-ACCESS-NOT-FOUND (err u107))
+(define-constant ERR-ACCESS-EXPIRED (err u108))
 
 (define-data-var contract-owner principal tx-sender)
 (define-data-var next-record-id uint u1)
 (define-data-var next-endorsement-id uint u1)
+(define-data-var next-access-id uint u1)
 
 (define-map authorized-institutions 
   principal 
@@ -69,6 +73,30 @@
 (define-map student-endorsements
   principal
   (list 100 uint)
+)
+
+(define-map access-grants
+  uint
+  {
+    student: principal,
+    viewer: principal,
+    access-type: (string-ascii 20),
+    granted-at: uint,
+    expires-at: (optional uint),
+    revoked: bool,
+    last-accessed: (optional uint),
+    access-count: uint
+  }
+)
+
+(define-map student-access-grants
+  principal
+  (list 50 uint)
+)
+
+(define-map viewer-access-grants
+  principal
+  (list 50 uint)
 )
 
 (define-read-only (get-contract-owner)
@@ -411,5 +439,167 @@
   (match (map-get? skill-endorsements endorsement-id)
     endorsement-data (get active endorsement-data)
     false
+  )
+)
+
+(define-public (grant-access
+  (viewer principal)
+  (access-type (string-ascii 20))
+  (duration-blocks (optional uint))
+)
+  (let ((access-id (var-get next-access-id)))
+    (begin
+      (asserts! (not (is-eq tx-sender viewer)) ERR-INVALID-INPUT)
+      (asserts! (> (len access-type) u0) ERR-INVALID-INPUT)
+      
+      (map-set access-grants access-id {
+        student: tx-sender,
+        viewer: viewer,
+        access-type: access-type,
+        granted-at: stacks-block-height,
+        expires-at: (match duration-blocks
+          blocks (some (+ stacks-block-height blocks))
+          none
+        ),
+        revoked: false,
+        last-accessed: none,
+        access-count: u0
+      })
+      
+      (map-set student-access-grants tx-sender
+        (unwrap! (as-max-len?
+          (append (default-to (list) (map-get? student-access-grants tx-sender)) access-id) u50)
+          ERR-INVALID-INPUT
+        )
+      )
+      
+      (map-set viewer-access-grants viewer
+        (unwrap! (as-max-len?
+          (append (default-to (list) (map-get? viewer-access-grants viewer)) access-id) u50)
+          ERR-INVALID-INPUT
+        )
+      )
+      
+      (var-set next-access-id (+ access-id u1))
+      (print {event: "access-granted", access-id: access-id, student: tx-sender, viewer: viewer})
+      (ok access-id)
+    )
+  )
+)
+
+(define-public (revoke-access (access-id uint))
+  (match (map-get? access-grants access-id)
+    access-data
+      (begin
+        (asserts! (is-eq tx-sender (get student access-data)) ERR-NOT-AUTHORIZED)
+        (ok (map-set access-grants access-id
+          (merge access-data {revoked: true})
+        ))
+      )
+    ERR-ACCESS-NOT-FOUND
+  )
+)
+
+(define-public (record-access (access-id uint))
+  (match (map-get? access-grants access-id)
+    access-data
+      (begin
+        (asserts! (is-eq tx-sender (get viewer access-data)) ERR-NOT-AUTHORIZED)
+        (asserts! (not (get revoked access-data)) ERR-ACCESS-DENIED)
+        (asserts! (not (is-access-expired access-id)) ERR-ACCESS-EXPIRED)
+        
+        (ok (map-set access-grants access-id
+          (merge access-data {
+            last-accessed: (some stacks-block-height),
+            access-count: (+ (get access-count access-data) u1)
+          })
+        ))
+      )
+    ERR-ACCESS-NOT-FOUND
+  )
+)
+
+(define-read-only (check-access (student principal) (viewer principal))
+  (let ((access-ids (default-to (list) (map-get? student-access-grants student))))
+    (ok (get has-access (fold check-viewer-access access-ids {viewer: viewer, has-access: false})))
+  )
+)
+
+(define-private (check-viewer-access (access-id uint) (state {viewer: principal, has-access: bool}))
+  (if (get has-access state)
+    state
+    (match (map-get? access-grants access-id)
+      access-data
+        (if (and
+              (is-eq (get viewer access-data) (get viewer state))
+              (not (get revoked access-data))
+              (not (is-access-expired access-id)))
+          {viewer: (get viewer state), has-access: true}
+          state
+        )
+      state
+    )
+  )
+)
+
+(define-read-only (is-access-expired (access-id uint))
+  (match (map-get? access-grants access-id)
+    access-data
+      (match (get expires-at access-data)
+        expiry (>= stacks-block-height expiry)
+        false
+      )
+    true
+  )
+)
+
+(define-read-only (get-access-grant (access-id uint))
+  (map-get? access-grants access-id)
+)
+
+(define-read-only (get-student-access-grants (student principal))
+  (default-to (list) (map-get? student-access-grants student))
+)
+
+(define-read-only (get-viewer-access-grants (viewer principal))
+  (default-to (list) (map-get? viewer-access-grants viewer))
+)
+
+(define-read-only (get-active-access-grants (student principal))
+  (filter is-active-access (get-student-access-grants student))
+)
+
+(define-private (is-active-access (access-id uint))
+  (match (map-get? access-grants access-id)
+    access-data
+      (and
+        (not (get revoked access-data))
+        (not (is-access-expired access-id))
+      )
+    false
+  )
+)
+
+(define-read-only (get-student-records-with-access (student principal))
+  (let ((has-access (unwrap! (check-access student tx-sender) (err ERR-ACCESS-DENIED))))
+    (asserts! has-access (err ERR-ACCESS-DENIED))
+    (ok (get-student-records student))
+  )
+)
+
+(define-read-only (get-access-statistics (student principal))
+  (let ((access-ids (get-student-access-grants student)))
+    (ok {
+      total-grants: (len access-ids),
+      active-grants: (len (get-active-access-grants student)),
+      total-accesses: (fold count-accesses access-ids u0)
+    })
+  )
+)
+
+(define-private (count-accesses (access-id uint) (total uint))
+  (match (map-get? access-grants access-id)
+    access-data (+ total (get access-count access-data))
+    total
   )
 )
